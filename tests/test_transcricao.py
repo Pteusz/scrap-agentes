@@ -68,6 +68,96 @@ def test_beam_invalido_vira_erro_claro(midias, monkeypatch, valor):
         transcricao.transcrever(midias["video"], modelo="small")
 
 
+class _Seg:
+    def __init__(self, ini, fim, texto):
+        self.start, self.end, self.text = ini, fim, texto
+
+
+class _ModeloPorParte:
+    """Devolve um trecho por pedaço de áudio, com tempo relativo ao início do pedaço."""
+
+    def __init__(self, texto):
+        self.texto, self.tamanho = texto, None
+
+    def transcribe(self, audio, **opcoes):
+        self.tamanho = len(audio)
+        return iter([_Seg(0.5, 1.5, self.texto)]), None
+
+
+def _audio_com_silencios(segundos, silencios):
+    import numpy as np
+
+    audio = np.full(segundos * 16000, 0.3, dtype=np.float32)
+    for s in silencios:
+        audio[int(s * 16000):int((s + 0.2) * 16000)] = 0.0
+    return audio
+
+
+def test_cortes_caem_no_trecho_mais_silencioso():
+    audio = _audio_com_silencios(60, [28.9, 44.1])
+    pontos = transcricao.cortes(audio, 4)
+    assert pontos[0] == 0 and pontos[-1] == len(audio) and len(pontos) == 5
+    assert pontos == sorted(pontos)
+    assert any(abs(p / 16000 - 28.9) < 0.3 for p in pontos)
+    assert any(abs(p / 16000 - 44.1) < 0.3 for p in pontos)
+    assert transcricao.cortes(audio, 1) == [0, len(audio)]
+
+
+def test_partes_somam_deslocamento_e_mantem_ordem():
+    audio = _audio_com_silencios(40, [])
+    modelos = [_ModeloPorParte(f"parte{i}") for i in range(4)]
+    brutos = transcricao._transcrever_em_partes(modelos, audio, "pt", 1)
+    pontos = transcricao.cortes(audio, 4)
+    assert [b[2] for b in brutos] == ["parte0", "parte1", "parte2", "parte3"]
+    assert [round(b[0], 3) for b in brutos] == [round(0.5 + p / 16000, 3) for p in pontos[:-1]]
+    assert sum(m.tamanho for m in modelos) == len(audio)
+
+
+def test_falha_numa_parte_vira_erro_de_transcricao():
+    class Quebra:
+        def transcribe(self, audio, **opcoes):
+            raise RuntimeError("sem memória")
+
+    with pytest.raises(ErroTranscricao, match="sem memória"):
+        transcricao._transcrever_em_partes([_ModeloPorParte("a"), Quebra()], _audio_com_silencios(30, []), "pt", 1)
+
+
+def test_partes_do_ambiente_usam_um_modelo_por_parte(midias, monkeypatch):
+    monkeypatch.setattr(transcricao, "_ler_wav", lambda _: _audio_com_silencios(45, []))
+    monkeypatch.setattr(transcricao.midia, "duracao_video", lambda *a, **k: 45.0)
+    chamadas = []
+
+    def falso(nome, partes, threads):
+        chamadas.append((nome, partes, threads))
+        return [_ModeloPorParte(f"p{i}") for i in range(partes)]
+
+    monkeypatch.setattr(transcricao, "_carregar_modelos_partes", falso)
+    monkeypatch.setenv("SCRAPAGENTES_WHISPER_PARTES", "4")
+    monkeypatch.delenv("SCRAPAGENTES_WHISPER_THREADS", raising=False)
+    trechos = transcricao.transcrever(midias["video"], modelo="small")
+    assert chamadas == [("small", 4, 1)]
+    assert [t["texto"] for t in trechos] == ["p0", "p1", "p2", "p3"]
+    assert all(a["fim_s"] <= b["inicio_s"] for a, b in zip(trechos, trechos[1:]))
+
+
+def test_audio_curto_nao_se_divide(midias, monkeypatch):
+    falso = _ModeloFalso()
+    monkeypatch.setitem(transcricao._modelos, "small", falso)
+    monkeypatch.setattr(transcricao, "_ler_wav", lambda _: _audio_com_silencios(15, []))
+    monkeypatch.setenv("SCRAPAGENTES_WHISPER_PARTES", "4")
+    transcricao.transcrever(midias["video"], modelo="small")
+    assert falso.beam == 5   # caiu no caminho de uma passada só
+
+
+@pytest.mark.parametrize("nome, valor", [("SCRAPAGENTES_WHISPER_PARTES", "0"),
+                                         ("SCRAPAGENTES_WHISPER_PARTES", "muitas"),
+                                         ("SCRAPAGENTES_WHISPER_THREADS", "-1")])
+def test_partes_e_threads_invalidos(midias, monkeypatch, nome, valor):
+    monkeypatch.setenv(nome, valor)
+    with pytest.raises(ErroTranscricao, match=nome):
+        transcricao.transcrever(midias["video"], modelo="small")
+
+
 def test_arquivo_inexistente_ou_sem_audio(tmp_path):
     with pytest.raises(ErroTranscricao):
         transcricao.transcrever(tmp_path / "nao_existe.mp4")

@@ -32,3 +32,21 @@ Registro curto das decisões tomadas ao longo das etapas. Cada entrada diz o que
 **`item_id` na resposta do `POST /itens`.** O SPEC diz 202 com `job_id` e `item_id`. Com a fila, um item novo só passa a existir quando o worker roda, então a resposta traz `item_id: null` nesse caso (o id real aparece em `GET /jobs/{id}`). Para URL já ingerida a resposta traz o id existente. **Confirmar com o Mateus** se isso serve ou se prefere criar o item vazio na hora.
 
 **Uploads do adaptador manual** ficam em `dados/entrada/<job_id>/` até o job terminar (sucesso ou erro final).
+
+## Velocidade da transcrição (2026-11-03)
+
+Medido na VPS (4 vCPU), `small`/`int8`, dois áudios: `fala_pt` (67,8 s, com referência humana) e um reel real (84,8 s, comparado ao texto da configuração atual). Validação de cada ajuste: WER contra a referência <= 10% e menor tempo que o melhor válido até ali; o que passa vira a base do próximo. Uma rodada por configuração, modelo já carregado.
+
+| ajuste (acumulado) | fala_pt | reel | WER fala_pt | divergência reel | resultado |
+|---|---|---|---|---|---|
+| atual: beam 5, 4 threads | 79,9 s | 117,6 s | 6,4% | - | base |
+| beam 1 | 47,3 s | 68,7 s | 7,9% | 12,9% | validado |
+| + `int8_float32` | 49,7 s | 69,6 s | | | rejeitado (sem ganho) |
+| + 2 threads | 40,4 s | 51,8 s | | | validado |
+| + 8 threads | 55,4 s | 73,0 s | | | rejeitado (excesso) |
+| + modelo `base` | 13,6 s | 17,4 s | 11,8% | 31,4% | rejeitado (WER > 10%) |
+| + 2 partes x 2 threads | 26,6 s | 31,3 s | 6,4% | 14,0% | validado |
+| + 4 partes x 1 thread | 22,5 s | 24,2 s | 5,9% | 11,4% | **melhor**: ~4x mais rápido que a base |
+
+Implementado (desligado por padrão): `SCRAPAGENTES_WHISPER_BEAM=1` e `SCRAPAGENTES_WHISPER_PARTES=4` (threads por parte = 4 / partes). Medição da implementação em `fala_pt`: 20,4 s com os modelos já carregados (31,9 s na primeira vez, que carrega os 4), WER 5,9%. Custo: pico de ~2,1 a 2,4 GiB de RAM contra ~0,8 GiB com uma passada, porque cada parte tem o seu modelo; os modelos ficam em memória no worker. Os cortes caem no ponto mais silencioso (até 3 s da divisão igual); áudio com menos de 10 s por parte usa menos partes. Ressalvas: um único vídeo com referência humana e uma rodada por medida; durante a transcrição os 4 núcleos ficam ocupados e a API pode responder mais devagar. Uma execução fria isolada pela CLI levou 168 s com a VPS sob carga de outra origem (load 2,5), então o tempo varia com a carga da máquina.
+
