@@ -3,7 +3,8 @@
 Entra um arquivo; sai uma lista ordenada de {inicio_s, fim_s, texto} (vazia se não houver fala).
 Usa faster-whisper em CPU com int8 e VAD ligado. Um trabalho por vez (trava no processo e entre
 processos). Configuração por ambiente: SCRAPAGENTES_WHISPER_MODELO (padrão `small`),
-SCRAPAGENTES_IDIOMA (padrão `pt`).
+SCRAPAGENTES_IDIOMA (padrão `pt`), SCRAPAGENTES_WHISPER_BEAM (padrão 5; 1 é a busca gulosa,
+bem mais rápida e um pouco menos precisa).
 
 Uso: python -m scrapagentes.transcricao <arquivo> [--modelo small] [--referencia texto.txt]
 Com --referencia imprime também o WER e o tempo de processamento sobre a duração do áudio.
@@ -23,6 +24,7 @@ from scrapagentes import midia
 
 MODELO_PADRAO = "small"
 IDIOMA_PADRAO = "pt"
+BEAM_PADRAO = 5
 
 _trava_processo = threading.Lock()
 _modelos: dict[str, object] = {}
@@ -113,6 +115,19 @@ def _carregar_modelo(nome: str):
     return _modelos[nome]
 
 
+def _beam() -> int:
+    bruto = os.environ.get("SCRAPAGENTES_WHISPER_BEAM", "").strip()
+    if not bruto:
+        return BEAM_PADRAO
+    try:
+        beam = int(bruto)
+    except ValueError:
+        beam = 0
+    if beam < 1:
+        raise ErroTranscricao("SCRAPAGENTES_WHISPER_BEAM deve ser um inteiro maior ou igual a 1")
+    return beam
+
+
 def transcrever(arquivo: Path, modelo: str | None = None, idioma: str | None = None,
                 ffmpeg: str | None = None) -> list[dict]:
     arquivo = Path(arquivo)
@@ -120,13 +135,14 @@ def transcrever(arquivo: Path, modelo: str | None = None, idioma: str | None = N
         raise ErroTranscricao(f"arquivo não encontrado: {arquivo.name}")
     modelo = modelo or os.environ.get("SCRAPAGENTES_WHISPER_MODELO", MODELO_PADRAO)
     idioma = idioma or os.environ.get("SCRAPAGENTES_IDIOMA", IDIOMA_PADRAO)
+    beam = _beam()
     with TravaDeTrabalho():
         with tempfile.TemporaryDirectory(prefix="scrapagentes-audio-") as pasta:
             wav = extrair_audio(arquivo, Path(pasta) / "audio.wav", ffmpeg)
             duracao = midia.duracao_video(wav, ffmpeg)
             segmentos, _ = _carregar_modelo(modelo).transcribe(
                 _ler_wav(wav), language=idioma, vad_filter=True, temperature=0.0,
-                condition_on_previous_text=False,
+                condition_on_previous_text=False, beam_size=beam,
             )
             brutos = [(s.start, s.end, s.text) for s in segmentos]
     return normalizar_trechos(brutos, duracao)

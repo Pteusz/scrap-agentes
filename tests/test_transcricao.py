@@ -40,6 +40,34 @@ def test_extrair_audio_16k_mono(midias, tmp_path):
     assert int.from_bytes(dados[24:28], "little") == 16000   # 16 kHz
 
 
+class _ModeloFalso:
+    def __init__(self):
+        self.beam = None
+
+    def transcribe(self, audio, **opcoes):
+        self.beam = opcoes["beam_size"]
+        return iter([]), None
+
+
+@pytest.mark.parametrize("valor, esperado", [(None, 5), ("1", 1), (" 3 ", 3)])
+def test_beam_vem_do_ambiente_com_padrao_5(midias, monkeypatch, valor, esperado):
+    falso = _ModeloFalso()
+    monkeypatch.setitem(transcricao._modelos, "small", falso)
+    monkeypatch.delenv("SCRAPAGENTES_WHISPER_BEAM", raising=False)
+    if valor is not None:
+        monkeypatch.setenv("SCRAPAGENTES_WHISPER_BEAM", valor)
+    assert transcricao.transcrever(midias["video"], modelo="small") == []
+    assert falso.beam == esperado
+
+
+@pytest.mark.parametrize("valor", ["0", "-2", "rapido"])
+def test_beam_invalido_vira_erro_claro(midias, monkeypatch, valor):
+    monkeypatch.setitem(transcricao._modelos, "small", _ModeloFalso())
+    monkeypatch.setenv("SCRAPAGENTES_WHISPER_BEAM", valor)
+    with pytest.raises(ErroTranscricao, match="SCRAPAGENTES_WHISPER_BEAM"):
+        transcricao.transcrever(midias["video"], modelo="small")
+
+
 def test_arquivo_inexistente_ou_sem_audio(tmp_path):
     with pytest.raises(ErroTranscricao):
         transcricao.transcrever(tmp_path / "nao_existe.mp4")
